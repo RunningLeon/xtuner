@@ -1,7 +1,6 @@
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from pydantic import Field
 from torch.distributed.device_mesh import DeviceMesh
 
@@ -55,7 +54,13 @@ class LogProbKwargs(BaseLossKwargs):
     shifted_labels: torch.Tensor
 
     def sp_split(self, sp_mesh: DeviceMesh) -> "LogProbKwargs":
+        from .utils import sp_split
+
         self.shifted_labels = sp_split(self.shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=-100)
+        return self
+
+    def to(self, device: torch.device | str) -> "LogProbKwargs":
+        self.shifted_labels = self.shifted_labels.to(device)
         return self
 
 
@@ -80,7 +85,7 @@ class LogProbContext(BaseLossContext):
         head_bias: torch.Tensor | None,
         loss_kwargs: LogProbKwargs,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, dict[str, Any]]]:
-        logits = F.linear(hidden_states, head_weight, head_bias).float()
+        logits = self.project_logits(hidden_states, head_weight, head_bias).float()
         logprobs = gather_logprobs(logits, loss_kwargs.shifted_labels)
         return logprobs, (None, {})
 
@@ -97,7 +102,7 @@ class LogProbContext(BaseLossContext):
         logprobs = torch.zeros((bs, seq_len), device=loss_kwargs.shifted_labels.device)
         for i in range(0, seq_len, self.loss_cfg.chunk_size):
             hidden_states_chunk = hidden_states[:, i : i + self.loss_cfg.chunk_size, :]
-            logits = F.linear(hidden_states_chunk, head_weight, head_bias).float()
+            logits = self.project_logits(hidden_states_chunk, head_weight, head_bias).float()
             chunked_labels = loss_kwargs.shifted_labels[:, i : i + self.loss_cfg.chunk_size]
             chunked_logprobs = gather_logprobs(logits, chunked_labels)
             logprobs[:, i : i + self.loss_cfg.chunk_size] = chunked_logprobs
@@ -161,7 +166,7 @@ class TopKLogProbContext(BaseLossContext):
         loss_kwargs: BaseLossKwargs,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, dict[str, Any]]]:
         del loss_kwargs
-        logits = F.linear(hidden_states, head_weight, head_bias).float()
+        logits = self.project_logits(hidden_states, head_weight, head_bias).float()
         selected_logits, token_ids = torch.topk(logits, k=self.loss_cfg.top_k, dim=-1)
         selected_logprobs = selected_logits - torch.logsumexp(logits, dim=-1, keepdim=True)
         return selected_logprobs, (token_ids, {})

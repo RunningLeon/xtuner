@@ -26,7 +26,6 @@ from fla.ops.kda.chunk_bwd import chunk_kda_bwd as _fla_chunk_kda_bwd
 from fla.ops.kda.chunk_intra import chunk_kda_fwd_intra
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 from ..fla_compat import fla_state_layout_kwargs
 from .chunk_cumsum import chunk_cumsum
@@ -54,7 +53,7 @@ def _chunk_indices(cu_seqlens: torch.Tensor | None, cu_seqlens_cpu: torch.Tensor
     f"{LIBRARY_NAME}::chunk_kda_fwd",
     mutates_args=(),
     schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, float scale, Tensor? cu_seqlens, "
-    "Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, bool transpose_state_layout) "
+    "Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, bool transpose_state_layout, bool causal_chunk) "
     "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
 )
 def chunk_kda_fwd(
@@ -69,9 +68,18 @@ def chunk_kda_fwd(
     safe_gate: bool,
     lower_bound: float | None,
     transpose_state_layout: bool,
+    causal_chunk: bool,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
+    if causal_chunk:
+        from lmdeploy.pytorch.kernels.cuda.kda import chunk_kda_fwd as causal_kda_fwd
+
+        o, _, g_prefix, aqk, akk, q_l2, q_rstd, k_l2, k_rstd = causal_kda_fwd(
+            q, k, v, g, beta, scale=scale, cu_seqlens=cu_seqlens,
+            state_v_first=transpose_state_layout,
+        )
+        return o, g_prefix, aqk, akk, q_l2, q_rstd, k_l2, k_rstd
     # L2-norming q/k here rather than through the kernel's own flag mirrors FLA's
     # `ChunkKDAFunction`, which does it outside the kernel and keeps `rstd` for the backward.
     q_l2, q_rstd = l2norm_fwd(q)
@@ -133,6 +141,7 @@ def _chunk_kda_fwd_fake(
     safe_gate: bool,
     lower_bound: float | None,
     transpose_state_layout: bool,
+    causal_chunk: bool,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -153,14 +162,15 @@ def _chunk_kda_fwd_fake(
 @torch.library.custom_op(
     f"{LIBRARY_NAME}::chunk_kda_bwd",
     mutates_args=(),
-    schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor Aqk, Tensor Akk, Tensor do, "
-    "float scale, Tensor? cu_seqlens, Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, "
-    "bool transpose_state_layout) "
+    schema="(Tensor q, Tensor k, Tensor q_rstd, Tensor k_rstd, Tensor v, Tensor g, Tensor beta, Tensor Aqk, Tensor Akk, Tensor do, "
+    "float scale, Tensor? cu_seqlens, Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, bool transpose_state_layout) "
     "-> (Tensor, Tensor, Tensor, Tensor, Tensor)",
 )
 def chunk_kda_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
+    q_rstd: torch.Tensor,
+    k_rstd: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
@@ -193,6 +203,10 @@ def chunk_kda_bwd(
         lower_bound=lower_bound,
         **fla_state_layout_kwargs(_fla_chunk_kda_bwd, transpose_state_layout),
     )[:5]
+    # FLA 0.5.2 disables Dynamo around l2norm_bwd. Keep it inside the
+    # custom-op boundary alongside the KDA adjoint, without another forward.
+    dq = l2norm_bwd(q, q_rstd, dq)
+    dk = l2norm_bwd(k, k_rstd, dk)
     return dq, dk, dv, db, dg
 
 
@@ -200,6 +214,8 @@ def chunk_kda_bwd(
 def _chunk_kda_bwd_fake(
     q: torch.Tensor,
     k: torch.Tensor,
+    q_rstd: torch.Tensor,
+    k_rstd: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
@@ -222,63 +238,29 @@ def _chunk_kda_bwd_fake(
     )
 
 
-class ChunkKDAFunction(torch.autograd.Function):
-    @staticmethod
-    @input_guard
-    @autocast_custom_fwd
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        scale: float,
-        cu_seqlens: torch.Tensor | None,
-        cu_seqlens_cpu: torch.Tensor | None,
-        safe_gate: bool,
-        lower_bound: float | None,
-        transpose_state_layout: bool,
-    ):
-        o, g_cumsum, Aqk, Akk, q_l2, q_rstd, k_l2, k_rstd = torch.ops.xtuner_kda.chunk_kda_fwd(
-            q, k, v, g, beta, scale, cu_seqlens, cu_seqlens_cpu, safe_gate, lower_bound, transpose_state_layout
-        )
-        # Only the L2-normed q/k are kept, exactly as FLA's `ChunkKDAFunction` does: it rebinds
-        # `q`/`k` to the normed tensors before saving, and its backward feeds those same normed
-        # tensors to both the kernel and `l2norm_bwd`.
-        ctx.save_for_backward(q_l2, q_rstd, k_l2, k_rstd, v, g_cumsum, beta, Aqk, Akk, cu_seqlens, cu_seqlens_cpu)
-        ctx.scale = scale
-        ctx.safe_gate = safe_gate
-        ctx.lower_bound = lower_bound
-        ctx.transpose_state_layout = transpose_state_layout
-        return o.type_as(q), None
+def _setup_context(ctx, inputs, output):
+    q, k, v, g, beta, scale, cu_seqlens, cu_seqlens_cpu, safe_gate, lower_bound, transpose_state_layout, _ = inputs
+    _, g_cumsum, aqk, akk, q_l2, q_rstd, k_l2, k_rstd = output
+    ctx.save_for_backward(q_l2, q_rstd, k_l2, k_rstd, v, g_cumsum, beta, aqk, akk, cu_seqlens, cu_seqlens_cpu)
+    ctx.mark_non_differentiable(*output[1:])
+    ctx.scale = scale
+    ctx.safe_gate = safe_gate
+    ctx.lower_bound = lower_bound
+    ctx.transpose_state_layout = transpose_state_layout
 
-    @staticmethod
-    @input_guard
-    @autocast_custom_bwd
-    def backward(ctx, do: torch.Tensor, dht: torch.Tensor | None):
-        q_l2, q_rstd, k_l2, k_rstd, v, g_cumsum, beta, Aqk, Akk, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
-        # The kernel consumed the L2-normed q/k, so its gradients are w.r.t. those; `l2norm_bwd`
-        # maps them back onto the original projections.
-        dq, dk, dv, db, dg = torch.ops.xtuner_kda.chunk_kda_bwd(
-            q_l2,
-            k_l2,
-            v,
-            g_cumsum,
-            beta,
-            Aqk,
-            Akk,
-            do,
-            ctx.scale,
-            cu_seqlens,
-            cu_seqlens_cpu,
-            ctx.safe_gate,
-            ctx.lower_bound,
-            ctx.transpose_state_layout,
-        )
-        dq = l2norm_bwd(q_l2, q_rstd, dq)
-        dk = l2norm_bwd(k_l2, k_rstd, dk)
-        return dq.to(q_l2), dk.to(k_l2), dv.to(v), dg, db.to(beta), None, None, None, None, None, None
+
+def _backward(ctx, do, *unused):
+    q, q_rstd, k, k_rstd, v, g, beta, aqk, akk, cu, cu_cpu = ctx.saved_tensors
+    dq, dk, dv, db, dg = chunk_kda_bwd(
+        q, k, q_rstd, k_rstd, v.contiguous(), g, beta.contiguous(), aqk, akk, do.contiguous(),
+        ctx.scale, cu, cu_cpu, ctx.safe_gate, ctx.lower_bound, ctx.transpose_state_layout,
+    )
+    return dq, dk, dv, dg, db, None, None, None, None, None, None, None
+
+
+# Register the adjoint on the opaque operator itself. Saved intermediates are
+# not independent differentiable outputs; only the actual output receives a VJP.
+chunk_kda_fwd.register_autograd(_backward, setup_context=_setup_context)
 
 
 def chunk_kda(
@@ -294,6 +276,7 @@ def chunk_kda(
     lower_bound: float | None = None,
     transpose_state_layout: bool = False,
     use_qk_l2norm_in_kernel: bool = True,
+    causal_chunk: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Chunked Kimi Delta Attention, traceable by ``torch.compile``.
@@ -322,6 +305,8 @@ def chunk_kda(
         tuple[torch.Tensor, None]: Outputs ``[B, T, H, V]``, and ``None`` for the final state,
         which this entry point does not produce.
     """
+    if causal_chunk and (not safe_gate or (lower_bound is not None and not -5.0 <= lower_bound < 0)):
+        raise ValueError("Causal KDA requires log gates bounded within [-5, 0]")
     if not use_qk_l2norm_in_kernel:
         raise NotImplementedError(
             "xtuner's compile-friendly chunk_kda always L2-norms q/k; use fla.ops.kda.chunk_kda "
@@ -340,6 +325,8 @@ def chunk_kda(
         )
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    return ChunkKDAFunction.apply(
-        q, k, v, g, beta, scale, cu_seqlens, cu_seqlens_cpu, safe_gate, lower_bound, transpose_state_layout
-    )
+    output = chunk_kda_fwd(
+        q.contiguous(), k.contiguous(), v.contiguous(), g.contiguous(), beta.contiguous(),
+        scale, cu_seqlens, cu_seqlens_cpu, safe_gate, lower_bound, transpose_state_layout, causal_chunk,
+    )[0]
+    return output, None

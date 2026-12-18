@@ -84,7 +84,11 @@ class fp8_matmul_weight_per_block_act_per_tile(torch.autograd.Function):
         seq, din = x.shape
 
         x_fp8, x_scale = per_tile_quant(x)
-        x_trans_fp8, x_trans_scale = trans_per_block_quant_gemm(x)
+        # Weight-gradient GEMM contracts over tokens, so its K needs 128
+        # alignment. Pad only that saved operand; forward/dx keep valid rows.
+        token_padding = (-seq) % 128
+        x_for_dw = nn.functional.pad(x, (0, 0, 0, token_padding)) if token_padding else x
+        x_trans_fp8, x_trans_scale = trans_per_block_quant_gemm(x_for_dw)
 
         dout = w_fp8._data.shape[0]
         out = x.new_empty((seq, dout))
@@ -124,7 +128,9 @@ class fp8_matmul_weight_per_block_act_per_tile(torch.autograd.Function):
         gemm_fp8_fp8_bf16_nt((grad_out_pad_fp8, grad_out_pad_scale), (w_fp8_data, w_fp8_scale), dx)
         dx = dx.unsqueeze(0)
 
-        grad_out_trans_fp8, grad_out_trans_scale = trans_per_tile_quant_gemm(grad_output_hp)
+        token_padding = (-seq) % 128
+        grad_for_dw = nn.functional.pad(grad_output_hp, (0, 0, 0, token_padding)) if token_padding else grad_output_hp
+        grad_out_trans_fp8, grad_out_trans_scale = trans_per_tile_quant_gemm(grad_for_dw)
         dw = grad_output_hp.new_empty((dout, din))
         gemm_fp8_fp8_bf16_nt((grad_out_trans_fp8, grad_out_trans_scale), (x_trans_fp8, x_trans_scale.contiguous()), dw)
 

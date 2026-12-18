@@ -143,6 +143,18 @@ _BaseLossContextT = TypeVar("_BaseLossContextT", bound="BaseLossContext")
 
 
 class BaseLossContext(nn.Module, ABC):
+    canonical_projection: bool = False
+
+    def project_logits(
+        self, hidden_states: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """One head contraction policy for scoring, eager loss and chunk replay."""
+        if self.canonical_projection:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+            logits = fixed_linear(hidden_states, weight)
+            return logits if bias is None else logits + bias
+        return torch.nn.functional.linear(hidden_states, weight, bias)
+
     def __init__(self, loss_cfg: BaseLossConfig, loss_kwargs: BaseLossKwargs):
         # LossContext需要负责几个功能：
         # 1. sequence parallel, 借助LossKwargs.sp_split 实现

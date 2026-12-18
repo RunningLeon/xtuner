@@ -1,3 +1,4 @@
+import os
 import torch
 
 
@@ -30,3 +31,11 @@ def to_fp8_saturated(x: torch.Tensor, float8_dtype: torch.dtype):
         return x.to(float8_dtype)
     else:
         raise ValueError(f"Unsupported float8_dtype: {float8_dtype}")
+
+def tile_weight_scale(amax: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Block weight scales only; preserve legacy rounding unless explicitly selected."""
+    if os.getenv("XTUNER_GLM53_OFFICIAL_EXPERT_SCALES") == "1":
+        if dtype != torch.float8_e4m3fn:
+            raise ValueError("GLM53 official tile scales require E4M3FN")
+        return amax.float().clamp_min(EPS) * (1.0 / 448.0)
+    return (amax.double().clamp_min(EPS) / torch.finfo(dtype).max).float()

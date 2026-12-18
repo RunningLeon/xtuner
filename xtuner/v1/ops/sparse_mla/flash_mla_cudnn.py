@@ -32,6 +32,7 @@ def flash_mla_cudnn_sparse_mla(
     indices: torch.Tensor,
     scaling: float | None,
     value_dim: int | None = None,
+    deterministic_backward: bool = False,
 ) -> SparseMLAOutputs:
     """FlashMLA forward + cuDNN backward, for NoPE (512-wide) absorbed
     latents."""
@@ -48,7 +49,7 @@ def flash_mla_cudnn_sparse_mla(
     indices = indices.to(torch.int32).contiguous()
     scale = float(scaling) if scaling is not None else q.shape[-1] ** -0.5
 
-    raw_output, softmax_lse, _ = _flash_mla_cudnn_forward(q, kv, indices, scale, value_dim or 512)
+    raw_output, softmax_lse, _ = _flash_mla_cudnn_forward(q, kv, indices, scale, value_dim or 512, deterministic_backward)
     return SparseMLAOutputs(raw_output=raw_output, softmax_lse=softmax_lse)
 
 
@@ -59,6 +60,7 @@ def _flash_mla_cudnn_forward(
     indices: Tensor,
     scaling: float,
     value_dim: int,
+    deterministic_backward: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
     from flash_mla import flash_mla_sparse_fwd
 
@@ -76,7 +78,9 @@ def _flash_mla_cudnn_forward(
 
 
 @_flash_mla_cudnn_forward.register_fake
-def _(q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int) -> tuple[Tensor, Tensor, Tensor]:
+def _(
+    q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int, deterministic_backward: bool
+) -> tuple[Tensor, Tensor, Tensor]:
     out = q.new_empty((*q.shape[:-1], value_dim))
     softmax_lse = q.new_empty(q.shape[:-1], dtype=torch.float32)
     lse_log2 = q.new_empty(q.shape[:-1], dtype=torch.float32)
@@ -84,15 +88,20 @@ def _(q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int) ->
 
 
 def _setup_flash_mla_cudnn_context(ctx, inputs, output) -> None:
-    q, kv, indices, scaling, _ = inputs
+    q, kv, indices, scaling, _, deterministic_backward = inputs
     raw_output, softmax_lse, _ = output
     ctx.scaling = scaling
+    ctx.deterministic_backward = deterministic_backward
     ctx.save_for_backward(q, kv, indices, raw_output, softmax_lse)
 
 
 def _flash_mla_cudnn_backward(ctx, grad_output: Tensor, grad_lse: Tensor, grad_lse_log2: Tensor):
     q, kv, indices, raw_output, softmax_lse = ctx.saved_tensors
-    dq, dkv = _cudnn_dsa_sparse_mla_backward_op(
+    backward = _cudnn_dsa_sparse_mla_backward_op
+    if ctx.deterministic_backward:
+        from .ordered_cudnn import ordered_cudnn_backward
+        backward = ordered_cudnn_backward
+    dq, dkv = backward(
         q,
         kv,
         raw_output,
@@ -101,7 +110,7 @@ def _flash_mla_cudnn_backward(ctx, grad_output: Tensor, grad_lse: Tensor, grad_l
         softmax_lse,
         ctx.scaling,
     )
-    return dq, dkv, None, None, None
+    return dq, dkv, None, None, None, None
 
 
 _flash_mla_cudnn_forward.register_autograd(

@@ -213,12 +213,15 @@ class DeepEPCombine(torch.autograd.Function):
         # load saved comm handle
         handle = ctx.saved_tensors
         if not ctx.is_async:
+            # Per-slot combine supplies a strided gradient. The producer-stream
+            # copy must precede the event that makes it visible to DeepEP.
+            grad_combined_x = grad_combined_x.contiguous()
             previous_event = buffer_capture()
         else:
             previous_event = ctx.backward_previous_event
 
         grad_x, event = combine_backward(
-            grad_combined_x, ctx.num_experts, handle, ctx.group, previous_event, async_finish=ctx.is_async
+            grad_combined_x.contiguous(), ctx.num_experts, handle, ctx.group, previous_event, async_finish=ctx.is_async
         )
 
         if ctx.is_async:
@@ -516,6 +519,20 @@ class DeepEPDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> DeepEPPreCombineResult:
+        if getattr(self, "canonical_combine", False):
+            if async_op or decoding or self._tp_size != 1:
+                raise NotImplementedError("Canonical DeepEP slot return requires synchronous training with expert TP1")
+            # No expert-owner weighting or BF16 rounding of partial sums. Each
+            # local expert row maps to exactly one received (token, slot).
+            n, k = dispatched["topk_ids"].shape
+            # The fallback row map is a flat original slot, unlike the private
+            # extension's inverse-map ABI. Derive it from IDs for both backends.
+            ids = dispatched["topk_ids"].reshape(-1)
+            sorted_slots = ids.argsort(stable=True)[ids.numel() - hidden_states.size(0):]
+            packed = hidden_states.new_zeros((n * k, hidden_states.size(-1)))
+            packed = packed.index_copy(0, sorted_slots, hidden_states)
+            return DeepEPPreCombineResult(hidden_states=packed.view(n, k, hidden_states.size(-1)),
+                                          forward_finished_event=None, backward_previous_event=None)
         hidden_states = unpermute(
             hidden_states,
             post_dispatched["row_ids_map"],
@@ -564,6 +581,19 @@ class DeepEPDispatcher(
         else:
             backward_previous_event = None
 
+        if getattr(self, "canonical_combine", False):
+            from lmdeploy.pytorch.kernels.cuda.moe_combine import moe_combine
+            packets = pre_combined["hidden_states"]
+            # One sender contributes per slot. DeepEP moves that BF16 value
+            # with all other senders zero, instead of summing weighted experts.
+            slots = [_async_combine(slot.contiguous(), self._virtual_n_experts, dispatched["handle"],
+                                    self._process_group, None, None, None)[0]
+                     for slot in packets.unbind(dim=1)]
+            flat = torch.stack(slots, dim=1).flatten(0, 1)
+            weights = pre_dispatched["topk_weights"]
+            order = torch.arange(weights.numel(), device=weights.device)
+            out = moe_combine(flat, order, weights)
+            return DeepEPCombineResult(hidden_states=out, forward_finished_event=None, backward_previous_event=None)
         combined_hidden_states, event = _async_combine(
             pre_combined["hidden_states"],
             self._virtual_n_experts,

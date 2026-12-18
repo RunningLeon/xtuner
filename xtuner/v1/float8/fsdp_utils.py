@@ -11,6 +11,7 @@ from torch.distributed._tensor import DTensor
 from torch.distributed.device_mesh import DeviceMesh
 
 from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
+from xtuner.v1.float8.float8_utils import tile_weight_scale
 from xtuner.v1.float8.float8_utils import (
     EPS,
     to_fp8_saturated,
@@ -108,8 +109,8 @@ def tensor_to_per_block_fp8_devided_64_scales(
         if isinstance(w1_amax, AsyncCollectiveTensor):
             w1_amax = w1_amax.wait()
     w1_amax = w1_amax.to(torch.float64)
-    w0_scales = torch.clamp(w0_amax, min=EPS) / torch.finfo(float8_dtype).max
-    w1_scales = torch.clamp(w1_amax, min=EPS) / torch.finfo(float8_dtype).max
+    w0_scales = tile_weight_scale(w0_amax, float8_dtype)
+    w1_scales = tile_weight_scale(w1_amax, float8_dtype)
     w0_scales = w0_scales.to(torch.float32)
     w1_scales = w1_scales.to(torch.float32)
     w0_scales = w0_scales.view(nw, dout_0 // block_size, din // block_size).contiguous()
@@ -157,7 +158,7 @@ def tensor_to_per_block_fp8_scales(
     # torch.compile and eager show different numerics for 1.0 / float32,
     # upcast to float64 to ensure same numeric between compile and eager
     w_amax = w_amax.to(torch.float64)
-    w_scales = torch.clamp(w_amax, min=EPS) / torch.finfo(float8_dtype).max
+    w_scales = tile_weight_scale(w_amax, float8_dtype)
     w_scales = w_scales.to(torch.float32)
 
     if dout >= block_size:

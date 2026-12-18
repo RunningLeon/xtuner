@@ -114,6 +114,12 @@ try:
         ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
             from xtuner.v1.ops.gated_deltanet.rms_norm_gated import rms_norm_gated
 
+            if getattr(self, "canonical", False):
+                if residual is not None or prenorm or residual_in_fp32 or self.bias is not None:
+                    raise NotImplementedError("Canonical KDA gated RMS supports the non-residual sigmoid site")
+                assert self.activation == "sigmoid"
+                from lmdeploy.pytorch.kernels.cuda.gated_rms_norm import gated_rms_norm
+                return gated_rms_norm(x, g, materialize_full(self.weight), self.eps)
             return rms_norm_gated(
                 x,
                 g,
@@ -193,6 +199,9 @@ class KDAConfig(BaseModel):
     sp_impl: Literal["ulysses", "fla"] = "ulysses"
     # Opt-in: keep sensitive gate projections outside FP8 and fix their token-row shape.
     gate_projection_block_size: int = Field(default=0, ge=0)
+    causal_chunk: bool = False
+    # Checkpoint precision policy; independent of the FFN FP8 setting.
+    quantize_projections: bool = True
 
     def build(
         self,
@@ -203,9 +212,9 @@ class KDAConfig(BaseModel):
     ) -> KimiDeltaAttention:
         del kwargs  # layer_type / rope_scaling_cfg / generate_config: KDA is NoPE, unused.
         return KimiDeltaAttention(
-            **self.model_dump(),
+            **self.model_dump(exclude={"quantize_projections"}),
             hidden_size=hidden_size,
-            float8_cfg=float8_cfg,
+            float8_cfg=float8_cfg if self.quantize_projections else None,
             layer_idx=layer_idx,
         )
 
@@ -233,6 +242,7 @@ class KimiDeltaAttention(nn.Module):
         rms_norm_eps: float = 1e-5,
         sp_impl: Literal["ulysses", "fla"] = "ulysses",
         gate_projection_block_size: int = 0,
+        causal_chunk: bool = False,
         layer_idx: int = 0,
         float8_cfg: Float8Config | None = None,
     ) -> None:
@@ -259,6 +269,17 @@ class KimiDeltaAttention(nn.Module):
         if sp_impl not in ("ulysses", "fla"):
             raise ValueError(f"Unsupported KDA sp_impl: {sp_impl!r}")
         self.sp_impl = sp_impl
+        self.causal_chunk = causal_chunk
+        if causal_chunk and (gate_lower_bound is None or not -5.0 <= gate_lower_bound < 0):
+            raise ValueError("Causal KDA requires log gates bounded within [-5, 0]")
+        if causal_chunk and sp_impl == "fla":
+            raise NotImplementedError("Causal KDA sequence-SP state exchange is not integrated yet")
+        self._chunk_kernel = chunk_kda
+        if causal_chunk:
+            from functools import partial
+            from xtuner.v1.ops.kda.chunk_kda import chunk_kda as xtuner_chunk_kda
+
+            self._chunk_kernel = partial(xtuner_chunk_kda, causal_chunk=True)
         self.gate_projection_block_size = gate_projection_block_size
         gate_float8_cfg = None if gate_projection_block_size else float8_cfg
 
@@ -297,6 +318,7 @@ class KimiDeltaAttention(nn.Module):
             self.g_b_proj = build_linear(head_dim, projection_size, bias=False, float8_cfg=gate_float8_cfg)
 
         self.o_norm = FusedRMSNormGated(head_dim, eps=rms_norm_eps, activation="sigmoid")
+        self.o_norm.canonical = self.causal_chunk
         self.o_proj = build_linear(projection_size, hidden_size, bias=False, float8_cfg=float8_cfg)
 
     def init_weights(self) -> None:
@@ -320,6 +342,8 @@ class KimiDeltaAttention(nn.Module):
         init_params(self.dt_bias, lambda t: t.uniform_(math.log(1e-3), math.log(1e-1)))
 
     def _select_kernel(self, seq_len: int, cp_context: Any | None):
+        if self.causal_chunk:
+            return self._chunk_kernel
         # A checkpoint's first pass uses no_grad even in eval mode. Reserve recurrent
         # dispatch for explicit inference so first-pass and replay computations agree.
         if (

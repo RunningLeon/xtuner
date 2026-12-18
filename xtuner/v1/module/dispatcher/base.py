@@ -426,11 +426,15 @@ class NaiveDispatcher(
             if self._expert_tp is None:
                 raise NotImplementedError("Naive dispatcher async_op=True requires ExpertTP.")
 
-        hidden_states = unpermute(
-            input_act=hidden_states,
-            row_id_map=post_dispatched["row_ids_map"],
-            probs=dispatched["topk_weights"],
-        )
+        if getattr(self, "canonical_combine", False):
+            from lmdeploy.pytorch.kernels.cuda.moe_combine import moe_combine
+            hidden_states = moe_combine(hidden_states, post_dispatched["row_ids_map"], dispatched["topk_weights"])
+        else:
+            hidden_states = unpermute(
+                input_act=hidden_states,
+                row_id_map=post_dispatched["row_ids_map"],
+                probs=dispatched["topk_weights"],
+            )
         if async_op:
             backward_previous_event = torch.cuda.Event()
             forward_finished_event = torch.cuda.Event()

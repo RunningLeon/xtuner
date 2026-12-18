@@ -58,6 +58,13 @@ try:
             if isinstance(weight, DTensor):
                 weight = weight.to_local()
 
+            if getattr(self, "canonical_silu_norm", False):
+                from lmdeploy.pytorch.kernels.cuda.gated_rms_norm import silu_gated_rms_norm
+
+                if self.activation not in ("silu", "swish") or self.bias is not None or residual is not None or prenorm:
+                    raise ValueError("Canonical GDN norm requires SiLU without bias or residual")
+                return silu_gated_rms_norm(x, g, weight, self.eps)
+
             if (
                 _hf_impl_enabled()
                 and self.activation in ("silu", "swish")

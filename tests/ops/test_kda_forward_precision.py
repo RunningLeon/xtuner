@@ -156,7 +156,8 @@ class TestKDAForwardPrecision:
             assert native_error < (1e-3 if dtype == torch.bfloat16 else 1e-4), (name, native_error)
 
     @pytest.mark.parametrize("packed", [True, False], ids=["default-packed", "custom-batch2"])
-    def test_compiled_forward_and_gradients(self, packed: bool) -> None:
+    @pytest.mark.parametrize("causal_chunk", [False, True], ids=["native", "causal"])
+    def test_compiled_forward_and_gradients(self, packed: bool, causal_chunk: bool) -> None:
         # compile 必须复用真实 prefix，且 q/k/v/g/beta 的梯度全部保持一致。
         torch.manual_seed(181)
         batch = 1 if packed else 2
@@ -178,10 +179,11 @@ class TestKDAForwardPrecision:
                 g,
                 b,
                 cu_seqlens=cu,
-                safe_gate=packed,
+                safe_gate=packed or causal_chunk,
                 transpose_state_layout=packed,
                 scale=None if packed else 0.17,
                 lower_bound=None if packed else -3.0,
+                causal_chunk=causal_chunk,
             )[0]
 
         expected = forward(*eager_inputs)

@@ -940,15 +940,15 @@ class BaseRLTrainer:
         if isinstance(self.tokenizer, (PreTrainedTokenizer, PreTrainedTokenizerFast)):
             self.tokenizer.save_pretrained(str(save_hf_path / "actor"))
 
-    async def _run_initial_evaluate(self) -> None:
+    async def _run_initial_evaluate(self, model_step: int) -> None:
         eval_batch: list[list[RolloutState]] = []
         try:
             eval_produce_result = await self.eval_agent_loop_manager.produce_batch(
                 self.evaluator.eval_batch_size,
-                train_step=1,
-                model_step=0,
+                train_step=self._cur_step + 1,
+                model_step=model_step,
             )
-            log_memory_event(tag="rl_trainer", marker="take_eval_batch_done train_step=0")
+            log_memory_event(tag="rl_trainer", marker=f"take_eval_batch_done model_step={model_step}")
             if XTUNER_DETERMINISTIC:
                 eval_produce_result.rollout_states = sort_rollout_state_for_deterministic(
                     eval_produce_result.rollout_states
@@ -957,12 +957,12 @@ class BaseRLTrainer:
             eval_metrics = self.evaluator.run(eval_batch)
             eval_trajectory_dir = self.exp_dir / "eval_rollout"
             eval_trajectory_dir.mkdir(parents=True, exist_ok=True)
-            eval_trajectory_path = eval_trajectory_dir / "eval_rollout_0.jsonl"
+            eval_trajectory_path = eval_trajectory_dir / f"eval_rollout_{model_step}.jsonl"
             self._save_eval_trajectories(eval_batch, eval_trajectory_path)
             self.logger.info(f"Initial eval trajectories saved to {eval_trajectory_path}")
             self.logger.info(f"Initial rollout evaluate scores {eval_metrics} and start training")
             tb_scores = {f"eval/{k}": v for k, v in eval_metrics.items()}
-            self._exp_tracker.add_scalars(tag_scalar_dict=tb_scores, global_step=0)
+            self._exp_tracker.add_scalars(tag_scalar_dict=tb_scores, global_step=model_step)
         finally:
             self._release_trace_sessions(_trace_session_ids(eval_batch))
 
@@ -1707,7 +1707,7 @@ class RLColocateTrainer(BaseRLTrainer):
             )
 
             if self._enable_initial_evaluate and not self._debug_rollout:
-                await self._run_initial_evaluate()
+                await self._run_initial_evaluate(model_step)
 
             self._benchmark_start_time_s = time.perf_counter()
             self._benchmark_training_samples = 0
@@ -2055,7 +2055,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
             await self.rollout_controller.validate_registered_workers_to_proxy.remote()  # type: ignore[attr-defined]
 
             if self._enable_initial_evaluate:
-                await self._run_initial_evaluate()
+                await self._run_initial_evaluate(self._cur_step)
                 # 初始 eval 会暂停 rollout generation；启动后台 producer 前先恢复。
                 await manager.continue_produce(model_step=self._cur_step)
 

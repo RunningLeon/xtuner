@@ -205,9 +205,11 @@ def cuda_token_unpermute(input_act, row_id_map, probs=None) -> Tensor:
 def cuda_token_permute_torch(
     input_act, indices, num_topK: int | None = None, num_out_tokens=0, num_negative_one_in_indices=0
 ) -> tuple[Tensor, Tensor]:
-    assert num_topK is None and num_out_tokens == 0 and num_negative_one_in_indices == 0, (
-        f"Unexpected arguments: num_topK={num_topK}, num_out_tokens={num_out_tokens}, num_negative_one_in_indices={num_negative_one_in_indices}"
-    )
+    if num_topK is not None:
+        raise ValueError("Explicit num_topK is not supported by the torch permutation")
+    if num_out_tokens or num_negative_one_in_indices:
+        if min(num_out_tokens, num_negative_one_in_indices) < 0 or num_out_tokens + num_negative_one_in_indices != indices.numel():
+            raise ValueError("DeepEP valid and unused slot counts must cover all routes")
     if indices.dim() == 1:
         topk = 1
     else:
@@ -215,6 +217,9 @@ def cuda_token_permute_torch(
     flatten_indices = indices.view(-1)
     sorted_indices = torch.argsort(flatten_indices, stable=True)
 
+    # DeepEP marks nonlocal routes -1; stable sort puts that known-size prefix first.
+    # Retain original flat slot indices so unpermute restores token/top-k positions.
+    sorted_indices = sorted_indices[num_negative_one_in_indices:]
     permuted_tokens = input_act.index_select(0, sorted_indices // topk)
     return permuted_tokens, sorted_indices
 

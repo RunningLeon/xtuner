@@ -102,6 +102,14 @@ def _unshard_hc_site(module: torch.nn.Module, site: str) -> tuple[torch.Tensor, 
     )
 
 
+def _site_norm(norm, x: torch.Tensor, canonical: bool) -> torch.Tensor:
+    if not canonical:
+        return norm(x)
+    from lmdeploy.pytorch.kernels.cuda.mhc import mhc_norm
+    weight = materialize_full(norm.weight, name="mhc.norm.weight")
+    return mhc_norm(x, weight, norm.variance_epsilon)
+
+
 class Glm53DenseDecoderLayer(DenseDecoderLayer):
     """Dense decoder layer (KDA + limited-SwiGLU dense MLP), mHC-wrapped at
     both sites.
@@ -147,11 +155,12 @@ class Glm53DenseDecoderLayer(DenseDecoderLayer):
             self.mhc_cfg.hc_eps,
             norm_eps=self.input_layernorm.variance_epsilon,
             projection_block_size=self.mhc_cfg.projection_block_size,
+            canonical=self.mhc_cfg.canonical,
         )
         attn_outputs: AttnOutputs = self.self_attn(
-            hidden_states=self.input_layernorm(x), position_embeddings=position_embeddings, seq_ctx=seq_ctx
+            hidden_states=_site_norm(self.input_layernorm, x, self.mhc_cfg.canonical), position_embeddings=position_embeddings, seq_ctx=seq_ctx
         )
-        hidden_states = hc_post(attn_outputs["projected_output"], residual, post, comb)
+        hidden_states = hc_post(attn_outputs["projected_output"], residual, post, comb, canonical=self.mhc_cfg.canonical)
 
         # ---- ffn site
         fn, scale, base = _unshard_hc_site(self, "ffn")
@@ -166,9 +175,10 @@ class Glm53DenseDecoderLayer(DenseDecoderLayer):
             self.mhc_cfg.hc_eps,
             norm_eps=self.post_attention_layernorm.variance_epsilon,
             projection_block_size=self.mhc_cfg.projection_block_size,
+            canonical=self.mhc_cfg.canonical,
         )
-        ffn_out = self.mlp(self.post_attention_layernorm(x))
-        hidden_states = hc_post(ffn_out, residual, post, comb)
+        ffn_out = self.mlp(_site_norm(self.post_attention_layernorm, x, self.mhc_cfg.canonical))
+        hidden_states = hc_post(ffn_out, residual, post, comb, canonical=self.mhc_cfg.canonical)
 
         return hidden_states
 
@@ -234,15 +244,16 @@ class Glm53MoEDecoderLayer(MoEDecoderLayer):
             self.mhc_cfg.hc_eps,
             norm_eps=self.input_layernorm.variance_epsilon,
             projection_block_size=self.mhc_cfg.projection_block_size,
+            canonical=self.mhc_cfg.canonical,
         )
         attention_forward = cast(Callable[..., AttnOutputs], self.self_attn)
         attn_outputs = attention_forward(
-            hidden_states=self.input_layernorm(x),
+            hidden_states=_site_norm(self.input_layernorm, x, self.mhc_cfg.canonical),
             position_embeddings=position_embeddings,
             seq_ctx=seq_ctx,
             **(attention_kwargs or {}),
         )
-        hidden_states = hc_post(attn_outputs["projected_output"], attn_residual, post, comb)
+        hidden_states = hc_post(attn_outputs["projected_output"], attn_residual, post, comb, canonical=self.mhc_cfg.canonical)
 
         # ---- ffn site
         fn, scale, base = _unshard_hc_site(self, "ffn")
@@ -257,8 +268,9 @@ class Glm53MoEDecoderLayer(MoEDecoderLayer):
             self.mhc_cfg.hc_eps,
             norm_eps=self.post_attention_layernorm.variance_epsilon,
             projection_block_size=self.mhc_cfg.projection_block_size,
+            canonical=self.mhc_cfg.canonical,
         )
-        hidden_states = self.post_attention_layernorm(x)
+        hidden_states = _site_norm(self.post_attention_layernorm, x, self.mhc_cfg.canonical)
 
         if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
             rollout_routed_experts = seq_ctx.rollout_routed_experts[:, self.layer_idx, :]
@@ -269,7 +281,11 @@ class Glm53MoEDecoderLayer(MoEDecoderLayer):
             )
         else:
             rollout_routed_experts = None
-        router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts)
+        router_results: RouterResults = self.gate(
+            hidden_states, rollout_routed_experts,
+            r3_pad_rows=seq_ctx.num_padding if rollout_routed_experts is not None and
+            getattr(self.gate.router, "canonical", False) else 0,
+        )
 
         return _MHCResidual(ffn_residual, post, comb), hidden_states, router_results, attn_outputs
 
@@ -289,4 +305,5 @@ class Glm53MoEDecoderLayer(MoEDecoderLayer):
             assert shared_experts_out is not None
             combined_hidden_states = combined_hidden_states + shared_experts_out
         combined_hidden_states = combined_hidden_states * self.hidden_factor
-        return hc_post(combined_hidden_states, residual.streams, residual.post, residual.comb)
+        return hc_post(combined_hidden_states, residual.streams, residual.post, residual.comb,
+                       canonical=self.mhc_cfg.canonical)

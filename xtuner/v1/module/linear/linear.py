@@ -9,6 +9,7 @@ from xtuner.v1.float8.float8_linear_tile_wise import TileWiseFloat8Linear
 
 
 class _Linear(nn.Linear):
+    canonical = False
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         """Forward pass of the linear layer."""
         if isinstance(self.weight, DTensor):
@@ -21,6 +22,10 @@ class _Linear(nn.Linear):
         else:
             w = self.weight
             b = self.bias
+        if self.canonical:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+            out = fixed_linear(input, w)
+            return out if b is None else out + b
         return F.linear(input, w, b)
 
 

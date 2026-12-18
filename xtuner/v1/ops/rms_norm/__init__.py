@@ -37,6 +37,13 @@ def native_zero_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon
     return output.type_as(x)
 
 
+def canonical_zero_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float) -> torch.Tensor:
+    """Same row reduction as aligned rollout, retaining the live raw-weight gradient."""
+    from lmdeploy.pytorch.kernels.cuda.fixed_linear import canonical_rms_norm
+
+    return canonical_rms_norm(x, 1.0 + weight.float(), epsilon)
+
+
 def get_rms_norm_fn() -> RMSNormProtocol:
     from xtuner.v1.utils import get_device
 

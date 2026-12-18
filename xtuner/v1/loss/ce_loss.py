@@ -223,7 +223,7 @@ class LMHeadLossContext(BaseLossContext):
         loss_kwargs: CELossKwargs,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, dict[str, Any]]]:
         # We do linear forward here to simplify the implementation of chunk loss (saving memory).
-        logits = F.linear(hidden_states, head_weight, head_bias)
+        logits = self.project_logits(hidden_states, head_weight, head_bias)
         logits = logits.float()  # (bs, seq_len, vocab_size)
 
         shifted_labels = loss_kwargs.shifted_labels  # (bs, seq_len)
@@ -269,6 +269,8 @@ class LMHeadLossContext(BaseLossContext):
             )
             return loss, (None, extra_info)
         else:
+            if self.canonical_projection:
+                raise NotImplementedError("Canonical projection requires eager or chunk loss, not fused Liger")
             assert self.liger_loss_fct is not None, "liger_loss_fct must be initialized in liger mode"
             shifted_labels = loss_kwargs.shifted_labels  # (bs, seq_len)
             loss_weight = loss_kwargs.loss_weight  # (bs, seq_len)

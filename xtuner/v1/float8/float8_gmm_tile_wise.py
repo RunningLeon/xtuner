@@ -11,6 +11,7 @@ from torch.nn import init
 
 from xtuner.v1.float8.distributed_utils import tensor_already_casted_to_fp8
 from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
+from xtuner.v1.float8.float8_utils import tile_weight_scale
 from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
 from xtuner.v1.float8.triton_kernels import (
@@ -60,7 +61,7 @@ class weight_to_per_block_float8_dynamic(torch.autograd.Function):
         # torch.compile and eager show different numerics for 1.0 / float32,
         # upcast to float64 to ensure same numeric between compile and eager
         w_amax = w_amax.to(torch.float64)
-        w_scales = torch.clamp(w_amax, EPS) / torch.finfo(float8_dtype).max
+        w_scales = tile_weight_scale(w_amax, float8_dtype)
         w_scales = w_scales.to(torch.float32)
         w_scaled = w.float() / w_scales
         w_bits_fp8 = to_fp8_saturated(w_scaled, float8_dtype)

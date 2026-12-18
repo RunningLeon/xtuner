@@ -102,6 +102,18 @@ class Glm53TextMoE(MoE):
 
     config: "Glm53TextMoEConfig"
 
+    def __init__(self, config: "Glm53TextMoEConfig") -> None:
+        super().__init__(config)
+        if config.mhc.canonical:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import canonical_rms_norm
+            self.norm.rms_norm_fn = canonical_rms_norm
+        self.lm_head.canonical_projection = config.canonical_linear
+        if config.canonical_linear:
+            from xtuner.v1.module.linear.linear import _Linear
+            for module in self.layers.modules():
+                if isinstance(module, _Linear):
+                    module.canonical = True
+
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
@@ -180,10 +192,27 @@ class Glm53TextMoE(MoE):
                     expert_tp_mesh=self.expert_tp_mesh,
                     ep_tp_mesh=self.ep_tp_mesh,
                 )
+                if config.canonical_moe:
+                    layers[str(layer_idx)].dispatcher.canonical_combine = True
+                    layers[str(layer_idx)].gate.canonical_projection = True
+                    layers[str(layer_idx)].gate.router.canonical = True
                 if self.config.freeze_routers:
                     gate = cast(nn.Module, layers[str(layer_idx)].gate)
                     gate.requires_grad_(False)
                     gate.eval()
+
+        if config.canonical_swiglu:
+            from functools import partial
+            from lmdeploy.pytorch.kernels.cuda.clamped_swiglu import clamped_swiglu, fused_clamped_swiglu
+            if config.swiglu_limit is None:
+                raise ValueError("Canonical GLM activation requires a clamp limit")
+            for index, layer in enumerate(layers.values()):
+                if index < config.first_k_dense_replace:
+                    layer.mlp.act_fn = partial(clamped_swiglu, limit=config.swiglu_limit)
+                else:
+                    layer.experts.moe_act = partial(fused_clamped_swiglu, limit=config.swiglu_limit)
+                    if layer.shared_experts is not None:
+                        layer.shared_experts.act_fn = partial(clamped_swiglu, limit=config.swiglu_limit)
 
         layers.__class__.__repr__ = module_dict_repr  # type: ignore[method-assign]
         return layers
@@ -321,7 +350,12 @@ class Glm53TextMoEConfig(MoEConfig):
         index_n_heads=32,
         index_kpool=4,
     )
-    linear_attention: KDAConfig | None = KDAConfig(num_heads=64, head_dim=128, gate_lower_bound=-5.0)
+    canonical_swiglu: bool = False
+    canonical_moe: bool = False
+    canonical_linear: bool = False
+    linear_attention: KDAConfig | None = KDAConfig(
+        num_heads=64, head_dim=128, gate_lower_bound=-5.0, quantize_projections=False
+    )
 
     tie_word_embeddings: bool = False
     n_routed_experts: int = 288
@@ -416,6 +450,7 @@ class Glm53TextMoEConfig(MoEConfig):
                 rms_norm_eps=cfg.rms_norm_eps,
             ),
             linear_attention=KDAConfig(
+                quantize_projections=False,
                 num_heads=cfg.linear_attn_config["num_heads"],
                 head_dim=cfg.linear_attn_config["head_dim"],
                 conv_kernel_size=cfg.linear_attn_config["short_conv_kernel_size"],

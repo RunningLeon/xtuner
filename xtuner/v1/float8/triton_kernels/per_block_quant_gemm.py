@@ -8,7 +8,8 @@ from torch import Tensor
 from torch.library import triton_op, wrap_triton
 from torch.profiler import ProfilerActivity, profile
 
-from xtuner.v1.float8.float8_utils import to_fp8_saturated
+from xtuner.v1.float8.float8_utils import tile_weight_scale
+from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.utils import maybe_compile
 
 
@@ -146,7 +147,7 @@ def per_block_quant_torch(tensor: torch.Tensor, block_size=128, float8_dtype=tor
     )
     amax = tensor_pad.abs().amax(-1, True)
     amax = amax.to(torch.float64)
-    scales = amax / torch.finfo(float8_dtype).max
+    scales = tile_weight_scale(amax, float8_dtype)
     scales = scales.to(torch.float32)
     tensor_pad_scaled = tensor_pad.float() / scales
     tensor_pad_bits_fp8 = to_fp8_saturated(tensor_pad_scaled, float8_dtype)

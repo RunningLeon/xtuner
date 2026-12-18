@@ -492,7 +492,13 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             return_value=ProduceBatchResult(rollout_states=[[eval_sample]])
         )
 
-        asyncio.run(trainer._run_initial_evaluate())
+        trainer._cur_step = 3
+        asyncio.run(trainer._run_initial_evaluate(model_step=3))
+        trainer.eval_agent_loop_manager.produce_batch.assert_awaited_once_with(
+            trainer.evaluator.eval_batch_size, train_step=4, model_step=3
+        )
+        self.assertEqual(trainer._save_eval_trajectories.call_args.args[1].name, "eval_rollout_3.jsonl")
+        self.assertEqual(trainer._exp_tracker.add_scalars.call_args.kwargs["global_step"], 3)
 
         trainer._release_trace_sessions.assert_called_once_with(["initial-eval"])
 

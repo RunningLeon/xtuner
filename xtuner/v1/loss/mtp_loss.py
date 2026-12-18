@@ -213,7 +213,7 @@ class MTPLossContext(LMHeadLossContext):
         from xtuner.v1.rl.loss import kl_penalty
         from xtuner.v1.rl.utils import gather_logprobs
 
-        logits = F.linear(hidden_states, head_weight, head_bias).float()
+        logits = self.project_logits(hidden_states, head_weight, head_bias).float()
 
         shifted_labels = loss_kwargs.shifted_labels
         loss_weight = loss_kwargs.loss_weight
@@ -392,10 +392,10 @@ class MTPE2ETVLossContext(LMHeadLossContext):
         # The target distribution is a teacher for this objective. Gradients are
         # defined only with respect to the draft distribution (Bebop Appendix F).
         with torch.no_grad():
-            target_logits = F.linear(target_hidden_states, head_weight.detach()).float()
+            target_logits = self.project_logits(target_hidden_states, head_weight.detach()).float()
             target_probs = F.softmax(target_logits, dim=-1)
 
-        draft_logits = F.linear(draft_hidden_states, head_weight).float()
+        draft_logits = self.project_logits(draft_hidden_states, head_weight).float()
         draft_probs = F.softmax(draft_logits, dim=-1)
         return torch.minimum(target_probs, draft_probs).sum(dim=-1).clamp_(0.0, 1.0)
 

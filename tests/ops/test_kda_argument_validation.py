@@ -4,7 +4,10 @@ import pytest
 import torch
 
 from xtuner.v1.ops.kda.causal_conv1d import CausalConv1dFunction, causal_conv1d
-from xtuner.v1.ops.kda.chunk_kda import ChunkKDAFunction, chunk_kda
+from xtuner.v1.ops.kda.chunk_kda import chunk_kda
+import importlib
+
+kda_module = importlib.import_module("xtuner.v1.ops.kda.chunk_kda")
 
 
 @pytest.fixture(params=["conv", "chunk"])
@@ -14,7 +17,7 @@ def entrypoint(request, monkeypatch):
     if request.param == "conv":
         monkeypatch.setattr(CausalConv1dFunction, "apply", lambda *args: x)
         return causal_conv1d, {"x": x.squeeze(-1), "weight": torch.zeros(1, 1)}, result
-    monkeypatch.setattr(ChunkKDAFunction, "apply", lambda *args: result)
+    monkeypatch.setattr(kda_module, "chunk_kda_fwd", lambda *args: (x,))
     return chunk_kda, {"q": x, "k": x, "v": x, "g": x, "beta": x.squeeze(-1)}, result
 
 
@@ -67,3 +70,21 @@ def test_conv_rejects_unsupported_activation(monkeypatch):
     monkeypatch.setattr(CausalConv1dFunction, "apply", lambda *args: pytest.fail("Kernel must not run"))
     with pytest.raises(ValueError, match="activation"):
         causal_conv1d(torch.zeros(1, 2, 1), torch.zeros(1, 1), activation="relu")
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_chunk_custom_op_fake_backward_retains_cpu_offsets(causal):
+    """Check dispatcher/autograd ABI, not CUDA arithmetic."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        shape = (1, 65, 2, 128)
+        q, k, v, g = [torch.empty(shape, requires_grad=True) for _ in range(4)]
+        beta = torch.empty(shape[:-1], requires_grad=True)
+        cu = torch.empty(3, dtype=torch.int32)
+        cu_cpu = torch.empty(3, dtype=torch.int32)
+        out, state = chunk_kda(q, k, v, g, beta, cu_seqlens=cu, cu_seqlens_cpu=cu_cpu,
+                               safe_gate=True, lower_bound=-5.0, causal_chunk=causal)
+        assert state is None and out.shape == q.shape
+        grads = torch.autograd.grad(out.sum(), (q, k, v, g, beta))
+        assert [value.shape for value in grads] == [value.shape for value in (q, k, v, g, beta)]

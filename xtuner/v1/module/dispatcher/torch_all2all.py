@@ -353,7 +353,11 @@ class TorchAll2AllDispatcher(
         topk_weights: torch.Tensor,  # noqa: ARG002 — kept for interface compatibility; not used here
         async_op: bool = False,
     ) -> TorchAll2AllPreDispatchResult:
-        permuted_hidden_states, row_ids_map = permute(hidden_states, topk_ids.to(torch.int32))
+        if getattr(self, "canonical_combine", False):
+            from lmdeploy.pytorch.kernels.cuda.moe_combine import moe_permute
+            permuted_hidden_states, row_ids_map = moe_permute(hidden_states, topk_ids.to(torch.int32))
+        else:
+            permuted_hidden_states, row_ids_map = permute(hidden_states, topk_ids.to(torch.int32))
 
         if async_op:
             forward_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -661,11 +665,17 @@ class TorchAll2AllDispatcher(
         async_op: bool = False,
     ) -> PostCombineResult:
         if not async_op:
-            hidden_states = unpermute(
-                combined["hidden_states"],
-                pre_dispatched["row_id_map"],
-                probs=dispatched["topk_weights"],
-            )
+            if getattr(self, "canonical_combine", False):
+                from lmdeploy.pytorch.kernels.cuda.moe_combine import moe_combine
+                hidden_states = moe_combine(
+                    combined["hidden_states"], pre_dispatched["row_id_map"], dispatched["topk_weights"]
+                )
+            else:
+                hidden_states = unpermute(
+                    combined["hidden_states"],
+                    pre_dispatched["row_id_map"],
+                    probs=dispatched["topk_weights"],
+                )
             backward_finished_event = None
         else:
             forward_previous_event = combined["forward_finished_event"]
@@ -673,11 +683,17 @@ class TorchAll2AllDispatcher(
             assert forward_previous_event is not None, "Please use `async_op=True` for combine!"
             assert backward_finished_event is not None, "Please use `async_op=True` for combine!"
             self.wait_comm_stream(forward_previous_event)
-            hidden_states = unpermute(
-                combined["hidden_states"],
-                pre_dispatched["row_id_map"],
-                probs=dispatched["topk_weights"],
-            )
+            if getattr(self, "canonical_combine", False):
+                from lmdeploy.pytorch.kernels.cuda.moe_combine import moe_combine
+                hidden_states = moe_combine(
+                    combined["hidden_states"], pre_dispatched["row_id_map"], dispatched["topk_weights"]
+                )
+            else:
+                hidden_states = unpermute(
+                    combined["hidden_states"],
+                    pre_dispatched["row_id_map"],
+                    probs=dispatched["topk_weights"],
+                )
             if hidden_states.grad_fn is not None:
                 hidden_states.grad_fn.register_hook(
                     get_backward_hook(

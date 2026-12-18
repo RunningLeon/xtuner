@@ -759,7 +759,15 @@ class PrecisionPolicy:
         if is_buffer:
             # Undeclared buffers keep their runtime dtype; changing them would alter existing checkpoints.
             return torch.float32 if name in self._buffer_names else runtime_dtype
-        # Pinned units only affect compute: their weights still go out as bf16, on purpose.
+        # Native pinned units still save BF16. Canonical RL additionally promises
+        # same-version head bits across export/live update, so it must not round
+        # an FP32 head to BF16. Do not declare it replicated: FSDP still owns it.
+        head = getattr(self._model, "lm_head", None)
+        fsdp_cfg = self._model.fsdp_config
+        if (name in ("lm_head.weight", "lm_head.bias")
+                and getattr(head, "canonical_projection", False)
+                and fsdp_cfg is not None and fsdp_cfg.fp32_lm_head):
+            return torch.float32
         return torch.float32 if name in self._param_names else torch.bfloat16
 
     def pin_unit(self, module: nn.Module) -> None:
@@ -1718,6 +1726,7 @@ class BaseModel(nn.Module):
                 param,
                 load_spec,
                 is_buffer=load_spec.name in buffer_names,
+                target_dtype=dtype,
                 distributed_save=distributed_save,
                 preserved_fused_shard_group=preserved_fused_shard_group,
                 target_fused_key_partition=target_fused_key_partition,
@@ -1747,6 +1756,7 @@ class BaseModel(nn.Module):
         load_spec: LoadSpec,
         *,
         is_buffer: bool,
+        target_dtype: torch.dtype,
         distributed_save: bool,
         preserved_fused_shard_group: dist.ProcessGroup | None,
         target_fused_key_partition: tuple[int, int] | None,
@@ -1756,10 +1766,14 @@ class BaseModel(nn.Module):
         # LoadSpec records both continuous and interleaved shard history, so every
         # parameter enters the same SavePlan path from its runtime-local tensor.
         runtime_tensor = param._local_tensor if isinstance(param, DTensor) else param
+        runtime_is_float8 = is_float8_weight(runtime_tensor)
         if runtime_tensor.is_floating_point():
             # Parameters and buffers share one declaration list, so a fused parameter writes all of its
             # HF keys with the same dtype instead of only the first one.
             save_dtype = self.precision.save_dtype(load_spec.name, runtime_tensor.dtype, is_buffer=is_buffer)
+            if (target_dtype == torch.float8_e4m3fn and runtime_is_float8 and not is_buffer
+                    and os.environ.get("XTUNER_RL_FP8_QUANTIZE_IN_BF16", "0") != "1"):
+                save_dtype = runtime_tensor.dtype
             checkpoint_tensor = runtime_tensor.to(dtype=save_dtype)
         else:
             checkpoint_tensor = runtime_tensor
@@ -1777,7 +1791,7 @@ class BaseModel(nn.Module):
         return _HFSaveBucketItem(
             tensor=checkpoint_tensor,
             save_plan=save_plan,
-            runtime_is_float8=is_float8_weight(runtime_tensor),
+            runtime_is_float8=runtime_is_float8,
             reconstruction_bytes=reconstruction_bytes,
         )
 

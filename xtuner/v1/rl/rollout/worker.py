@@ -372,6 +372,12 @@ class RolloutConfig(BaseModel):
             help="Whether to enable float8 quantization for the rollout worker.",
         ),
     ] = False
+    weight_update_dtype: Literal["bfloat16", "float8_e4m3fn"] = "bfloat16"
+    """HF weight-update wire dtype; direct FP8 preserves the training master quantization domain.
+
+    Direct FP8 currently requires native FP8 training and the LMDeploy PyTorch
+    receiver. Default BF16 export keeps the existing receiver-side quantization.
+    """
     extra_rollout_config: Annotated[
         dict,
         Parameter(

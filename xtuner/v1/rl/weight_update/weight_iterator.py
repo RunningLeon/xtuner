@@ -64,6 +64,12 @@ class WeightIterator:
             model = getattr(model, submodule)
 
         dtype = torch.bfloat16
+        if getattr(self.rollout_info.rollout_config, "weight_update_dtype", "bfloat16") == "float8_e4m3fn":
+            if self.rollout_info.backend != "pytorch":
+                raise NotImplementedError("Direct FP8 HF weight updates currently support LMDeploy PyTorch only")
+            if model.config.float8_cfg is None or not model.config.float8_cfg.enable_float8:
+                raise ValueError("Direct FP8 HF weight updates require native FP8 training")
+            dtype = torch.float8_e4m3fn
         bucket_size = int(self.config.update_weight_bucket_size_in_gb * 1024**3)
         train_enable_ep = model.fsdp_config is not None and model.fsdp_config.ep_size > 1
         params = model._load_spec_params()
@@ -106,12 +112,34 @@ class WeightIterator:
             device=DEVICE,
             bucket_size=bucket_size,
         )
+        # A frozen predictor is never evaluated by the policy loss. Preserve its
+        # checkpoint E4M3 payload and inverse scales; its power-of-two scales
+        # cannot in general be recovered by requantizing dequantized BF16.
+        frozen_draft = None
+        predictor = getattr(model.config, "mtp_config", None)
+        if (dtype == torch.float8_e4m3fn and predictor is not None and predictor.frozen
+                and __import__("os").environ.get("XTUNER_GLM53_OFFICIAL_EXPERT_SCALES") == "1"):
+            import json
+            from pathlib import Path
+            from safetensors import safe_open
+            from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+            if not isinstance(model.config, Glm53TextMoEConfig):
+                raise ValueError("Official frozen predictor contract requires GLM53")
+            checkpoint_root = Path(self.rollout_info.rollout_config.model_path)
+            checkpoint_index = json.loads((checkpoint_root / "model.safetensors.index.json").read_text())["weight_map"]
+            frozen_draft = f".layers.{model.config.num_hidden_layers}.mlp.experts."
         for name_list, param_list in chain(fused_gen, other_gen):
             # FlattenedTensorBucket stores one dtype per payload. Qwen3.5 keeps
             # selected norm and A_log weights in fp32, so split those from the
             # otherwise bf16 HF-save bucket before handing it to the transport.
             state_dicts: dict[torch.dtype, dict[str, torch.Tensor]] = {}
             for name, param in zip(name_list, param_list, strict=True):
+                if frozen_draft is not None and frozen_draft in name:
+                    with safe_open(checkpoint_root / checkpoint_index[name], framework="pt", device="cpu") as shard:
+                        source = shard.get_tensor(name)
+                        if source.shape != param.shape or source.dtype != param.dtype:
+                            raise ValueError(f"Frozen predictor shape/dtype mismatch for {name}")
+                        param = source.to(param.device)
                 state_dicts.setdefault(param.dtype, {})[name] = param.detach()
             for state_dict in state_dicts.values():
                 yield WeightUpdateBatch(state_dict, train_enable_ep=train_enable_ep, finished=False)

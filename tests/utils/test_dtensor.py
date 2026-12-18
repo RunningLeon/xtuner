@@ -93,3 +93,12 @@ class TestIsEvenlyDistributed:
         # 3 不能被 mesh 的 2 个 rank 整除；若 _StridedShard 被漏判，会错误地返回 True。
         assert not is_evenly_distributed(_strided_dtensor(fake_mesh, torch.randn(2, 8), (3, 8)))
         assert is_evenly_distributed(_strided_dtensor(fake_mesh, torch.randn(2, 8), (4, 8)))
+
+def test_materialize_rejects_strided_shard_and_partial(fake_mesh):
+    from torch.distributed.tensor import DTensor, Partial
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    for placement in (_StridedShard(0, split_factor=2), Partial()):
+        tensor = DTensor.from_local(torch.ones(4, 8), fake_mesh, [placement], shape=torch.Size([8, 8]), stride=(8, 1))
+        with pytest.raises(RuntimeError, match="still sharded"):
+            materialize_full(tensor)

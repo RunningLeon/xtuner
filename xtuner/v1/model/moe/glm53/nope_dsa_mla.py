@@ -11,6 +11,7 @@ are all ``"full"`` (design doc 3.4/F5), so every layer runs its own indexer inde
 unlike GLM-5.2's ``dsa_topk_source_layer``/``GLM52MTPBlock`` machinery.
 """
 
+from functools import partial
 from typing import Literal, cast
 
 import torch
@@ -138,6 +139,10 @@ class KPoolIndexer(nn.Module):
         gate_weight = materialize_full(self.index_kpool_compress_gate, name="indexer.index_kpool_compress_gate")
         kpool_ape = materialize_full(self.index_kpool_compress_ape, name="indexer.index_kpool_compress_ape")
 
+        if getattr(self, "canonical", False):
+            from xtuner.v1.ops.sparse_mla.canonical_kpool import canonical_kpool_indices
+
+            return canonical_kpool_indices(self, hidden_states, q_resid, seq_ctx, gate_weight, kpool_ape)
         q = self.wq_b(q_resid).view(bsz, seq_len, self.index_n_heads, self.index_head_dim)
         k, weights = self._prepare_fn(self, hidden_states)
         gate_scores = F.linear(hidden_states, gate_weight)
@@ -211,6 +216,7 @@ class NoPEDSAMLAConfig(MLAConfig):
     # them on the RMSNorm class default (1e-6) silently deviates from the checkpoint
     # definition. The default keeps the old behaviour for callers that have no config.
     rms_norm_eps: float = 1e-6
+    canonical_mla: bool = False
 
     @model_validator(mode="after")
     def _check(self) -> "NoPEDSAMLAConfig":
@@ -298,12 +304,18 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         indexer_backend: KPoolIndexerBackend,
         indexer_topk_query_chunk_size: int | None,
         freeze_dsa_indexer: bool,
+        canonical_mla: bool = False,
         indexer_balance_sp: bool = False,
         indexer_sp_full_pool_work_ratio: float = 0.5,
         indexer_kpool_fp32_prep: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self.canonical_mla = canonical_mla
+        if canonical_mla:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import canonical_rms_norm
+            self.q_a_layernorm.rms_norm_fn = canonical_rms_norm
+            self.kv_a_layernorm.rms_norm_fn = canonical_rms_norm
         if self.q_lora_rank is None:
             raise ValueError("NoPE DSA MLA requires q_lora_rank because the indexer consumes q_a_layernorm output.")
 
@@ -327,6 +339,8 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         self.sparse_mla_backend = sparse_mla_backend
         self.freeze_dsa_indexer = freeze_dsa_indexer
         self.sparse_mla_func: SparseMLAProtocol = get_sparse_mla(sparse_mla_backend)
+        if canonical_mla and sparse_mla_backend == "flash_mla_cudnn":
+            self.sparse_mla_func = partial(self.sparse_mla_func, deterministic_backward=True)
         self.alignment = _SPARSE_MLA_ALIGNMENT[sparse_mla_backend]
         if indexer_backend == "tilelang_deepselect":
             ensure_deep_select_runtime_available()
@@ -352,6 +366,7 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
             sp_full_pool_work_ratio=indexer_sp_full_pool_work_ratio,
             indexer_kpool_fp32_prep=indexer_kpool_fp32_prep,
         )
+        self.indexer.canonical = canonical_mla
         if freeze_dsa_indexer:
             self.indexer.requires_grad_(False)
 
@@ -384,6 +399,9 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         else:
             topk_ids = self.indexer(hidden_states, q_resid, seq_ctx)
 
+        if self.canonical_mla:
+            from lmdeploy.pytorch.kernels.cuda.sparse_indices import canonical_sparse_indices
+            topk_ids = canonical_sparse_indices(topk_ids)
         out = self.sparse_mla_func(query_states, key_states, topk_ids, self.softmax_scale, value_dim=self.kv_lora_rank)
         raw_output = torch.einsum("shm,hdm->shd", out.raw_output, w_vc)
         raw_output = raw_output.reshape(bsz, seq_len, self.num_attention_heads * self.v_head_dim).contiguous()

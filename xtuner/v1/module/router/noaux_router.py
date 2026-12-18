@@ -78,7 +78,7 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         # `BaseModel.precision` to keep it out of dtype casts and write it back as fp32.
         self.fp32_buffer_names = ("e_score_correction_bias",)
 
-    def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
+    def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None, *, r3_pad_rows: int = 0) -> RouterResults:
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
         else:
@@ -135,6 +135,19 @@ class NoAuxRouter(nn.Module, RouterProtocol):
             denominator = topk_weight.sum(dim=-1, keepdim=True) + 1e-20
             topk_weight = topk_weight / denominator
         topk_weight = topk_weight * self.router_scaling_factor  # must multiply the scaling factor
+
+        if getattr(self, "canonical", False):
+            from lmdeploy.pytorch.kernels.cuda.router import canonical_router
+            if r3_pad_rows:
+                assert rollout_routed_experts is not None and 0 < r3_pad_rows <= logits.shape[0]
+                with torch.no_grad():
+                    _, pad_ids = canonical_router(logits[-r3_pad_rows:], self.e_score_correction_bias,
+                                                  self.top_k, self.router_scaling_factor, None)
+                rollout_routed_experts = torch.cat((rollout_routed_experts[:-r3_pad_rows],
+                                                    pad_ids.to(rollout_routed_experts)), dim=0)
+            topk_weight, topk_ids = canonical_router(
+                logits, self.e_score_correction_bias, self.top_k, self.router_scaling_factor, rollout_routed_experts
+            )
 
         # TODO: (yehaochen) `Dispatcher` calculate the distribution duplicatedly
         tokens_per_expert = torch.histc(

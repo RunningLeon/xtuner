@@ -121,6 +121,25 @@ class Qwen3_5_VLTextMoE(Qwen3VLTextMoE):
         else:
             return [key]
 
+    def _to_float8(self, gathered_tensor_list, name_list, runtime_is_float8_list, dtype):
+        """Preserve Qwen's expert axis on both E4M3 payloads and per-expert block scales."""
+        inputs = []
+        shapes = {}
+        for w, key, fp8 in zip(gathered_tensor_list, name_list, runtime_is_float8_list, strict=True):
+            if fp8 and key.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+                if w.ndim != 3 or w.shape[1] % 128 or w.shape[2] % 128:
+                    raise ValueError(f"Expected block-aligned [experts, N, K] for {key}, got {w.shape}")
+                shapes[key] = tuple(w.shape)
+                w = w.flatten(0, 1)
+            inputs.append(w)
+        tensors, keys = super()._to_float8(inputs, name_list, runtime_is_float8_list, dtype)
+        for i, key in enumerate(keys):
+            base = key.removesuffix("_scale_inv")
+            if base in shapes:
+                e, n, k = shapes[base]
+                tensors[i] = tensors[i].reshape((e, n, k) if key == base else (e, n // 128, k // 128))
+        return tensors, keys
+
     def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
         if "fused_w1w3.weight" in name and "mtp" not in name:
             # hf: num_experts, 2 * expert_dim, hidden_size
@@ -177,8 +196,91 @@ class Qwen3_5_VLTextMoEConfig(MoEConfig):
     def layers_type(self) -> list[Literal["full_attention", "linear_attention"]]:
         return ["linear_attention" if bool((i + 1) % 4) else "full_attention" for i in range(self.num_hidden_layers)]
 
+    canonical_shared_gate: bool = False
+    canonical_expert_ep: bool = False
+    canonical_d256_attention: bool = False
+    canonical_full_attn_out: bool = False
+    canonical_gdn_state_v_first: bool = False
+    canonical_gdn_out_proj: bool = False
+    canonical_silu_norm: bool = False
+    canonical_router_projection: bool = False
+    canonical_head: bool = False
+    canonical_offset_norm: bool = False
+
     def build(self) -> Qwen3_5_VLTextMoE:
-        return Qwen3_5_VLTextMoE(self)
+        model = Qwen3_5_VLTextMoE(self)
+        if self.canonical_expert_ep:
+            from functools import partial
+
+            from lmdeploy.pytorch.kernels.cuda.clamped_swiglu import fused_clamped_swiglu
+            from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEDecoderLayer
+
+            if self.ep_size <= 1:
+                raise ValueError("Qwen canonical expert EP requires an EP mesh")
+            for layer in model.modules():
+                if isinstance(layer, MoEDecoderLayer):
+                    layer.dispatcher.canonical_combine = True
+                    layer.experts.moe_act = partial(fused_clamped_swiglu, limit=float("inf"))
+        if self.canonical_shared_gate:
+            from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEDecoderLayer
+            for layer in model.modules():
+                if isinstance(layer, MoEDecoderLayer) and layer.with_shared_expert_gate:
+                    if not hasattr(layer.shared_expert_gate, "canonical"):
+                        raise NotImplementedError("Shared gate requires a BF16 canonical-capable linear")
+                    layer.shared_expert_gate.canonical = True
+        if self.canonical_d256_attention:
+            from xtuner.v1.module.attention.mha import MultiHeadAttention
+            from xtuner.v1.ops.flash_attn.gpu import causal_d256_attention
+
+            for module in model.modules():
+                if isinstance(module, MultiHeadAttention):
+                    if module.head_dim != 256 or module.with_sink or module.window_size != (-1,-1):
+                        raise ValueError("Unqualified Qwen attention for canonical D256")
+                    module.attn_impl_func = causal_d256_attention
+        if self.canonical_full_attn_out:
+            from xtuner.v1.module.attention.mha import MultiHeadAttention
+
+            for module in model.modules():
+                if isinstance(module, MultiHeadAttention):
+                    if not hasattr(module.o_proj, "canonical"):
+                        raise NotImplementedError("Qwen fixed full-attention output requires a canonical-capable linear")
+                    module.o_proj.canonical = True
+        if self.canonical_silu_norm or self.canonical_gdn_out_proj or self.canonical_gdn_state_v_first:
+            from functools import partial
+
+            from xtuner.v1.module.attention.gated_deltanet import GatedDeltaNet
+
+            for module in model.modules():
+                if isinstance(module, GatedDeltaNet):
+                    module.norm.canonical_silu_norm = self.canonical_silu_norm
+                    module.out_proj.canonical = self.canonical_gdn_out_proj
+                    if self.canonical_gdn_state_v_first:
+                        # Match the indexed LM state layout without replacing the XT autograd op.
+                        from xtuner.v1.ops.fla_compat import fla_state_layout_kwargs
+
+                        fn = module.chunk_gated_delta_rule
+                        layout = (
+                            {"transpose_state_layout": True}
+                            if fn.__module__.startswith("xtuner.")
+                            else fla_state_layout_kwargs(fn, True)
+                        )
+                        module.chunk_gated_delta_rule = partial(fn, **layout)
+        if self.canonical_router_projection:
+            from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEGate
+
+            for module in model.modules():
+                if isinstance(module, MoEGate):
+                    module.canonical_projection = True
+        if self.canonical_head:
+            model.lm_head.canonical_projection = True
+        if self.canonical_offset_norm:
+            from xtuner.v1.module.rms_norm import RMSNorm
+            from xtuner.v1.ops.rms_norm import canonical_zero_centered_rms_norm
+
+            for module in model.modules():
+                if isinstance(module, RMSNorm) and module.zero_centered:
+                    module.rms_norm_fn = canonical_zero_centered_rms_norm
+        return model
 
 
 class Qwen3_5_VLTextMoE35BA3BConfig(Qwen3_5_VLTextMoEConfig):

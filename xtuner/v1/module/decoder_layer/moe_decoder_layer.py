@@ -151,6 +151,7 @@ class MoEGate(nn.Module):
     ):
         super().__init__()
         self.n_routed_experts = n_routed_experts
+        self.canonical_projection = False
         self.router_compute_dtype = router_compute_dtype
         self.router_projection_block_size = router_projection_block_size
         if router_projection_block_size and router_compute_dtype != "float32":
@@ -169,7 +170,7 @@ class MoEGate(nn.Module):
             self.bias = nn.Parameter(torch.zeros(self.n_routed_experts))
 
     def forward(
-        self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None = None
+        self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None = None, *, r3_pad_rows: int = 0
     ) -> RouterResults:
         _, _, h = hidden_states.shape
         ### compute gating score
@@ -184,11 +185,18 @@ class MoEGate(nn.Module):
         if self.gate_bias:
             bias = self.bias.to_local() if isinstance(self.bias, DTensor) else self.bias
 
-        if self.router_compute_dtype == "native":
+        if self.canonical_projection:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+            logits = fixed_linear(hidden_states.float(), weight.float())
+            if bias is not None:
+                logits = logits + bias.float()
+        elif self.router_compute_dtype == "native":
             logits = F.linear(hidden_states, weight, bias)
         else:
             bias = bias.float() if bias is not None else None
             logits = fp32_linear(hidden_states, weight, bias, block_size=self.router_projection_block_size)
+        if r3_pad_rows:
+            return self.router(logits, rollout_routed_experts, r3_pad_rows=r3_pad_rows)
         return self.router(logits, rollout_routed_experts)
 
         # Debug for aligning with hf implementation.

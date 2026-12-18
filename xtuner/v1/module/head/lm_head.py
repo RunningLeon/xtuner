@@ -19,6 +19,8 @@ Labels: TypeAlias = torch.Tensor
 
 
 class LMHead(nn.Linear):
+    canonical_projection: bool = False
+
     @overload  # type: ignore[override]
     def forward(
         self, hidden_states: HiddenStates, loss_ctx: None = None
@@ -45,9 +47,16 @@ class LMHead(nn.Linear):
             b = self.bias
         if loss_ctx is None:
             assert isinstance(hidden_states, torch.Tensor)
-            logits = F.linear(hidden_states, w, b)
+            if self.canonical_projection:
+                from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+                logits = fixed_linear(hidden_states, w)
+                if b is not None:
+                    logits = logits + b
+            else:
+                logits = F.linear(hidden_states, w, b)
             return None, (logits.float(), {})
         else:
+            loss_ctx.canonical_projection = self.canonical_projection
             return loss_ctx.forward(hidden_states, w, b)  # type: ignore[arg-type]
 
     @overload  # type: ignore

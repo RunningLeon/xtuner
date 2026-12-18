@@ -482,3 +482,19 @@ def test_native_generate_contains_route_failure_and_preserves_diagnostic():
         patch("xtuner.v1.rl.rollout.utils.free_object_refs"),
     ):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("token_mode,field", [(True, "random_seed"), (False, "seed")])
+@pytest.mark.parametrize("seed", [None, 0, 73])
+def test_lmdeploy_sampling_payload(seed, token_mode, field):
+    state = _state()
+    state.sample_params = SampleParams(
+        return_token_ids=token_mode, sampling_seed=seed, min_tokens=2, max_tokens=8, stops=["END"]
+    )
+    payload = _worker()._get_request_payload(state)
+    assert "sampling_seed" not in payload
+    if seed is None:
+        assert field not in payload
+    else:
+        assert payload[field] == seed
+    assert payload["min_new_tokens"] == 2 and payload["stop"] == ["END"]

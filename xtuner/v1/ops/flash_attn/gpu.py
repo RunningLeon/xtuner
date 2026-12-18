@@ -677,3 +677,103 @@ try:
         return softmax_d
 except ImportError:
     flash_attn_varlen_func_v2 = None  # type: ignore
+
+# FA3 saved-output/LSE ABI, deterministic FA2 VJP in D256.
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _causal_zero(DQ, DK, CU, HQ: tl.constexpr, HK: tl.constexpr, D: tl.constexpr):
+    seq = tl.program_id(0)
+    h = tl.program_id(1)
+    a = tl.load(CU + seq)
+    b = tl.load(CU + seq + 1)
+    dim = tl.arange(0, D)
+    if b > a:
+        tl.store(DQ + (a * HQ + h) * D + dim, 0.0)
+    if b == a + 1 and h < HK:
+        tl.store(DK + (a * HK + h) * D + dim, 0.0)
+
+
+class _CausalD256Bridge(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, cu, m, scale):
+
+        if q.dtype != torch.bfloat16 or q.shape[-1] != 256 or k.shape != v.shape or q.size(0) != k.size(0):
+            raise ValueError("D256 BF16 equal-length self attention required")
+        o, lse = _flash_attn_varlen_forward_v3(q, k, v, cu, cu, m, m, scale, True)
+        ctx.save_for_backward(q, k, v, o, lse, cu, m)
+        ctx.scale = scale
+        ctx.mark_non_differentiable(lse)
+        return o, lse
+
+    @staticmethod
+    def backward(ctx, dy, _):
+
+        q, k, v, o, lse, cu, m = ctx.saved_tensors
+        dq, dk, dv = [torch.empty_like(x, memory_format=torch.contiguous_format) for x in (q, k, v)]
+        _flash_attn_varlen_backward(
+            dy.contiguous(),
+            q,
+            k,
+            v,
+            o,
+            lse.contiguous(),
+            dq,
+            dk,
+            dv,
+            cu,
+            cu,
+            m,
+            m,
+            0.0,
+            ctx.scale,
+            True,
+            -1,
+            -1,
+            0.0,
+            None,
+            True,
+            None,
+            False,
+        )
+        _causal_zero[(cu.numel() - 1, q.size(1))](dq, dk, cu, q.size(1), k.size(1), q.size(-1))
+        return dq, dk, dv, None, None, None
+
+
+def causal_d256_attention(
+    q,
+    k,
+    v,
+    *,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    window_size,
+    dropout_p,
+    softmax_scale,
+    causal,
+    deterministic,
+    **kwargs,
+):
+    """Qwen full-attention adapter only: equal packed histories, zero dropout, no sinks."""
+    if (
+        kwargs
+        or tuple(window_size) != (-1, -1)
+        or dropout_p != 0
+        or not causal
+        or not deterministic
+        or q.size(0) != 1
+        or k.size(0) != 1
+        or v.size(0) != 1
+    ):
+        raise ValueError("Canonical D256 requires deterministic unwindowed causal self attention")
+    if cu_seqlens_q.shape != cu_seqlens_k.shape:
+        raise ValueError("Different packed Q/K sequence counts")
+    if cu_seqlens_q is not cu_seqlens_k:
+        torch._assert_async((cu_seqlens_q == cu_seqlens_k).all(), "Different packed Q/K histories")
+    q, k, v = [x.squeeze(0).transpose(0, 1) for x in (q, k, v)]
+    o, lse = _CausalD256Bridge.apply(q, k, v, cu_seqlens_q, max_seqlen_q, softmax_scale)
+    return {"raw_output": o.unsqueeze(0), "softmax_lse": lse}

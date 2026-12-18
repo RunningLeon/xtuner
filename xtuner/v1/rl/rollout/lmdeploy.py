@@ -329,6 +329,8 @@ class LMDeployWorker(RolloutWorker):
                 "top_k": sample_params.top_k,
                 "skip_special_tokens": sample_params.skip_special_tokens,
             }
+            if sample_params.sampling_seed is not None:
+                lmdeploy_sample_params["seed"] = sample_params.sampling_seed
             if sample_params.stops:
                 lmdeploy_sample_params["stop"] = sample_params.stops
             if sample_params.min_tokens > 0:
@@ -459,6 +461,58 @@ class LMDeployWorker(RolloutWorker):
             )
 
         extra_engine_config: Dict[str, Any] = {}
+        if lmdeploy_config_kwargs.pop("fp32_gated_norm", False):
+            if backend != "pytorch":
+                raise ValueError("FP32 gated RMSNorm requires the PyTorch backend.")
+            extra_engine_config.setdefault("hf_overrides", {})["fp32_gated_norm"] = True
+        if lmdeploy_config_kwargs.pop("canonical_router_projection", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical router projection requires the PyTorch backend.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_router_projection"] = True
+        if lmdeploy_config_kwargs.pop("canonical_silu_norm", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical gated SiLU requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_silu_norm"] = True
+        if lmdeploy_config_kwargs.pop("canonical_shared_gate", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical shared expert gate requires PyTorch")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_shared_gate"] = True
+        if lmdeploy_config_kwargs.pop("canonical_expert_ep", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical expert EP requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_expert_ep"] = True
+        if lmdeploy_config_kwargs.pop("canonical_conv_sm90", False):
+            if backend != "pytorch":
+                raise ValueError("Qwen SM90 convolution requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_conv_sm90"] = True
+        if lmdeploy_config_kwargs.pop("canonical_packed_conv", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical Qwen packed convolution requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_packed_conv"] = True
+        if lmdeploy_config_kwargs.pop("canonical_gdn_chunk", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical Qwen GDN chunk requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_gdn_chunk"] = True
+        if lmdeploy_config_kwargs.pop("canonical_d256_phase", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical Qwen D256 attention phase requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_d256_phase"] = True
+        if lmdeploy_config_kwargs.pop("canonical_full_attn_out", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical full-attention output requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_full_attn_out"] = True
+        if lmdeploy_config_kwargs.pop("canonical_gdn_out_proj", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical GDN output projection requires PyTorch.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_gdn_out_proj"] = True
+        if lmdeploy_config_kwargs.pop("canonical_head", False):
+            if backend != "pytorch" or not self.config.fp32_lm_head:
+                raise ValueError("Canonical LM head requires the PyTorch backend and FP32 LM head.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_head"] = True
+        if lmdeploy_config_kwargs.pop("canonical_offset_norm", False):
+            if backend != "pytorch":
+                raise ValueError("Canonical offset RMSNorm requires the LMDeploy PyTorch backend.")
+            extra_engine_config.setdefault("hf_overrides", {})["canonical_offset_norm"] = True
         if backend == "pytorch" and self.config.enable_return_routed_experts:
             extra_engine_config["enable_return_routed_experts"] = True
         if backend == "pytorch" and self.config.router_n_groups:
@@ -593,4 +647,10 @@ class LMDeployWorker(RolloutWorker):
         )
 
     def _transform_sample_params(self, sample_params: SampleParams) -> dict:
-        return sample_params.model_dump(exclude_none=True)
+        params = sample_params.model_dump(exclude_none=True)
+        # /generate uses GenerationConfig field names; chat completions uses seed.
+        if "sampling_seed" in params:
+            params["random_seed"] = params.pop("sampling_seed")
+        params["min_new_tokens"] = params.pop("min_tokens")
+        params["stop"] = params.pop("stops")
+        return params

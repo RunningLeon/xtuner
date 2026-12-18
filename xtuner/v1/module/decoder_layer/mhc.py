@@ -66,6 +66,7 @@ class MHCConfig(BaseModel):
     hc_eps: float = 1e-6
     hc_sinkhorn_iters: int = 20
     projection_block_size: int = Field(default=0, ge=0)
+    canonical: bool = False
 
 
 def hc_split_sinkhorn(
@@ -139,6 +140,7 @@ def hc_pre(
     eps: float,
     norm_eps: float = 1e-6,
     projection_block_size: int = 0,
+    canonical: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Reduce ``hc_mult`` streams down to one, returning the reduced state and
     the ``post``/``comb`` weights that the matching :func:`hc_post` call will
@@ -170,6 +172,9 @@ def hc_pre(
             - ``post`` (``[B, S, hc_mult]``): post weights used by :func:`hc_post`.
             - ``comb`` (``[B, S, hc_mult, hc_mult]``): combination weights used by :func:`hc_post`.
     """
+    if canonical:
+        from lmdeploy.pytorch.kernels.cuda.mhc import mhc_pre
+        return mhc_pre(x, hc_fn.to(x.dtype), hc_scale, hc_base, hc_mult, iters, eps, norm_eps)
     shape, dtype = x.size(), x.dtype
     x_flat = x.flatten(2)
     # HF keeps both the unweighted norm and mixing projection in fp32. A BF16
@@ -185,7 +190,7 @@ def hc_pre(
     return y.to(dtype), post, comb
 
 
-def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
+def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor, canonical: bool = False) -> Tensor:
     """Expand the single-stream block output back into ``hc_mult`` streams.
 
     ``out[..., h, d] = post[..., h] * x[..., d] + sum_{h'} comb[..., h', h] * residual[..., h', d]``,
@@ -213,6 +218,9 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
         Tensor: Updated HC-expanded streams, shape ``[B, S, hc_mult, hidden_size]``, cast
             back to ``residual.dtype``.
     """
+    if canonical:
+        from lmdeploy.pytorch.kernels.cuda.mhc_post import hc_post_fused
+        return hc_post_fused(x, residual, post, comb)
     if _USE_MHC_KERNELS:
         raise NotImplementedError(
             "XTUNER_USE_MHC_KERNELS=1 requests the DeepSeek TileKernels mhc backend, which "

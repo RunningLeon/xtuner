@@ -17,6 +17,16 @@ from xtuner.v1.utils import load_spec as load_spec_module
 from xtuner.v1.utils.load_spec import LoadSpec, ShardDescriptor
 
 
+@pytest.fixture(autouse=True)
+def cpu_allocator_cleanup_stub(monkeypatch: pytest.MonkeyPatch):
+    # CPU has no accelerator allocator. Stub only the cleanup side effect;
+    # weight selection, dtype conversion, quantization and payload assertions
+    # below remain real. This does NOT test CUDA cache or IPC transport.
+    from xtuner.v1.rl.weight_update import weight_iterator
+    if weight_iterator.DEVICE == "cpu":
+        monkeypatch.setattr(weight_iterator, "DEVICE_MODULE", SimpleNamespace(empty_cache=lambda: None))
+
+
 class MixedDtypeModel(BaseModel):
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
@@ -38,7 +48,7 @@ class ExpertShardModel(BaseModel):
         self.experts = nn.Parameter(
             torch.arange(ep_rank * 4, (ep_rank + 1) * 4, device=get_device(), dtype=torch.bfloat16)
         )
-        self.fsdp_config = SimpleNamespace(ep_size=2)
+        self.fsdp_config = SimpleNamespace(ep_size=2, fp32_lm_head=False)
         self.ep_mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: ep_group)
         self.load_spec_mapping = {
             "experts": LoadSpec(
@@ -71,10 +81,10 @@ class DirectFloat8WeightModel(BaseModel):
             )
         )
         self.layers = nn.ModuleDict({"0": layer})
-        self.fsdp_config = SimpleNamespace(ep_size=1)
+        self.fsdp_config = SimpleNamespace(ep_size=1, fp32_lm_head=False)
         self._init_load_spec()
 
-    def to_hf_key_list(self, key: str) -> list[str]:
+    def _model_hf_keys(self, key: str) -> list[str]:
         return [key]
 
 
@@ -146,7 +156,7 @@ def test_hf_weight_update_batches_have_one_dtype() -> None:
 def test_fp8_hf_weight_update_uses_bfloat16() -> None:
     model = MixedDtypeModel()
     model.config.float8_cfg = Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE)
-    model.fsdp_config = SimpleNamespace(ep_size=1)
+    model.fsdp_config = SimpleNamespace(ep_size=1, fp32_lm_head=False)
     rollout_info = _single_rank_rollout_info(backend="pytorch")
     iterator = WeightIterator(
         config=SimpleNamespace(update_weight_bucket_size_in_gb=1, model_cfg=None),
@@ -182,6 +192,43 @@ def test_direct_fp8_weight_update_quantizes_bfloat16() -> None:
 
     assert torch.equal(batch.state_dict["model.layers.0.weight"], expected_data)
     assert torch.equal(batch.state_dict["model.layers.0.weight_scale_inv"], expected_scale)
+
+
+def test_opt_in_hf_fp8_update_preserves_master_domain(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("XTUNER_RL_FP8_QUANTIZE_IN_BF16", raising=False)
+    generator = torch.Generator().manual_seed(11)
+    master = torch.randn(128, 128, generator=generator)
+    expected_data, expected_scale = per_block_quant_torch(master)
+    staged_data, staged_scale = per_block_quant_torch(master.bfloat16())
+    assert not (torch.equal(staged_data, expected_data) and torch.equal(staged_scale, expected_scale))
+    model = DirectFloat8WeightModel(master)
+    info = _single_rank_rollout_info(backend="pytorch")
+    info.rollout_config.weight_update_dtype = "float8_e4m3fn"
+    iterator = WeightIterator(
+        config=SimpleNamespace(update_weight_bucket_size_in_gb=1, model_cfg=model.config),
+        engine=SimpleNamespace(model=model), rollout_info=info, global_hf_keys_mapping_cache={},
+    )
+    batches = list(iterator.iter_hf_batches(final_update=True))
+    assert batches[-1].finished and not batches[-1].state_dict
+    assert all(len({tensor.dtype for tensor in batch.state_dict.values()}) == 1 for batch in batches[:-1])
+    actual = {name: value.cpu() for batch in batches for name, value in batch.state_dict.items()}
+    assert torch.equal(actual["layers.0.weight"].view(torch.uint8), expected_data.view(torch.uint8))
+    assert torch.equal(actual["layers.0.weight_scale_inv"], expected_scale)
+
+
+@pytest.mark.parametrize("backend, native_fp8", [("vllm", True), ("pytorch", False)])
+def test_opt_in_hf_fp8_update_rejects_unsupported_contract(backend: RolloutBackend, native_fp8: bool) -> None:
+    model = DirectFloat8WeightModel(torch.ones(128, 128))
+    if not native_fp8:
+        model.config.float8_cfg = None
+    info = _single_rank_rollout_info(backend=backend)
+    info.rollout_config.weight_update_dtype = "float8_e4m3fn"
+    iterator = WeightIterator(
+        config=SimpleNamespace(update_weight_bucket_size_in_gb=1, model_cfg=model.config),
+        engine=SimpleNamespace(model=model), rollout_info=info, global_hf_keys_mapping_cache={},
+    )
+    with pytest.raises((NotImplementedError, ValueError)):
+        list(iterator.iter_hf_batches())
 
 
 @pytest.mark.parametrize(
